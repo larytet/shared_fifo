@@ -55,7 +55,51 @@ writer has taken the slot meanwhile, and the reader throws the copy away.
 - All processes must run on the same machine, with the same byte order. Linux and macOS.
 - The file is created with mode 0600. Use `os.Chmod` to let other users in.
 - The payload is copied with atomic words, so there is no data race in the sense of the Go memory model. The price is
-  speed: about 0.9 microseconds to publish 256 bytes on a laptop (i7-10750H), one writer.
+  speed: about 1 microsecond to publish 256 bytes on a laptop (i7-10750H), one writer.
+
+## Similar projects
+
+The ideas are not new. What to look at, starting with the closest matches (as of December 2026):
+
+**Several writers, every reader sees every message, slow readers lose messages**
+
+- [Data::PubSub::Shared](https://metacpan.org/dist/Data-PubSub-Shared) (Perl, XS). The closest one: a ring in `mmap`
+  memory, private cursors, overflow counters. Integers are published with an atomic fetch-add, strings under a mutex.
+  Readers can block on a futex.
+- [photon-ring](https://github.com/userFRM/photon-ring) (Rust). Stamped slots, one or many producers, payload copied as
+  atomic words. Documented for threads, not for processes.
+- [golang-cz/ringbuf](https://github.com/golang-cz/ringbuf) (Go). Many writers, many subscribers, inside one process.
+
+**One writer, many readers, in shared memory**
+
+- [SPMC_Queue](https://github.com/MengRao/SPMC_Queue) and [PubSubQueue](https://github.com/MengRao/PubSubQueue) (C++).
+  The writer is not aware of the readers. PubSubQueue has variable-size messages and "key messages" for late joiners.
+- [msgq](https://github.com/commaai/msgq) (C++, C, Python). Pub/sub between processes, by comma.ai.
+- [bcast](https://github.com/HaveFunTrading/bcast) (Rust). A broadcast buffer for shared memory.
+- [Firedancer tango](https://github.com/firedancer-io/firedancer/tree/main/src/tango) (C). A ring of metadata, with the
+  payload in a separate cache.
+
+**Shared memory, but each message goes to one reader**
+
+- [shaq](https://github.com/anza-xyz/shaq) (Rust) and [shaq-go](https://github.com/tanmay4l/shaq-go) (Go). SPSC and MPMC
+  queues, with the same memory layout in both languages.
+- [shmring](https://github.com/oguzhankynk/shmring) (C++). SPSC and MPMC queues, plus a broadcast ring with one writer.
+  Documents what happens when a process dies.
+- [Agrona ManyToOneRingBuffer](https://github.com/aeron-io/agrona) (Java). Many writers, one reader. Its `unblock()`
+  skips a message that a dead writer has claimed and never finished.
+
+**Complete messaging systems**
+
+- [Aeron](https://github.com/aeron-io/aeron) (Java, C, C++). IPC and UDP, with flow control, recording and replay.
+- [iceoryx2](https://github.com/eclipse-iceoryx/iceoryx2) (Rust, with bindings). Zero-copy IPC middleware.
+- [LMAX Disruptor](https://github.com/LMAX-Exchange/disruptor) (Java) and
+  [go-disruptor](https://github.com/smarty/go-disruptor) (Go). Between threads of one process. The producers wait for
+  the slowest consumer, so nothing is lost.
+
+**Articles**
+
+- [Nanosecond IPC: A Lock-Free Shared Memory Broadcast Bus in Rust](https://bangnbx.github.io/posts/nanosecond-ipc-a-lock-free-shared-memory-broadcast-bus-in-rust.html)
+- [Efficient Inter-Process Pub-Sub in C++: A Lock-Free, Low-Latency SPMC Queue](https://medium.com/@manojddesilva/efficient-inter-process-pub-sub-in-c-a-lock-free-low-latency-spmc-queue-9ee06f916827)
 
 ## Tests
 
