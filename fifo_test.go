@@ -208,6 +208,9 @@ const (
 	envTotal      = "SHARED_FIFO_TOTAL"
 )
 
+// childRoles are the other things a child process can do.
+var childRoles = map[string]func(path string) error{}
+
 // TestMain also runs the child processes of the stress test.
 func TestMain(m *testing.M) {
 	role := os.Getenv(envRole)
@@ -222,7 +225,9 @@ func TestMain(m *testing.M) {
 		return value
 	}
 	var err error
-	if role == "writer" {
+	if run := childRoles[role]; run != nil {
+		err = run(os.Getenv(envPath))
+	} else if role == "writer" {
 		err = stressWriter(os.Getenv(envPath), number(envID), number(envCount))
 	} else {
 		err = stressReader(os.Getenv(envPath), number(envTotal))
@@ -294,7 +299,7 @@ func stressReader(path string, total uint64) error {
 		}
 		last[writer] = sequence
 	}
-	if received+reader.Lost() != total {
+	if received+reader.Lost()+reader.Abandoned() != total {
 		return fmt.Errorf("received %d + lost %d is not %d", received, reader.Lost(), total)
 	}
 	fmt.Printf("received %d, lost %d\n", received, reader.Lost())

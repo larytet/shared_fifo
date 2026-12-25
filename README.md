@@ -32,11 +32,11 @@ A writer claims a slot with one atomic add on the tail. No two writers can get t
 messages in parallel. The slot header is one 64-bit word:
 
 ```
-sequence << 2 | READY | ALLOCATED
+sequence (48 bits) | owner (13 bits) | ABANDONED | READY | ALLOCATED
 ```
 
 1. The writer claims a position: `tail.Add(1)`.
-2. It sets `ALLOCATED` with the new sequence, `READY` is unset. The slot has an owner, everybody else keeps out.
+2. It sets `ALLOCATED` with the new sequence and its own number, `READY` is unset. The slot has an owner, everybody else keeps out.
 3. It copies the message.
 4. It sets `READY`. Only now may readers take the message.
 
@@ -48,14 +48,53 @@ writer has taken the slot meanwhile, and the reader throws the copy away.
 - Writers never wait for readers. A slow reader is lapped, and counts the messages it lost.
 - Messages come in the order of the claims. A slow writer therefore holds back the readers, even if the messages after
   its own are ready.
-- A writer that dies between the claim and `READY` leaves a hole. Readers stop there with the status `Allocated` (or
-  `Empty`, if it died before it set the flag), and writers stop one lap later. There is no automatic recovery: detect
-  it, and create a new FIFO.
+- A writer that is stopped, but not dead, keeps its slot. Readers wait for it, and so do writers one lap later.
 - `Read` never blocks. How to wait (spin, yield, sleep) is up to the caller.
 - All processes must run on the same machine, with the same byte order. Linux and macOS.
 - The file is created with mode 0600. Use `os.Chmod` to let other users in.
-- The payload is copied with atomic words, so there is no data race in the sense of the Go memory model. The price is
-  speed: about 1 microsecond to publish 256 bytes on a laptop (i7-10750H), one writer.
+- At most 8191 writers at a time. The sequence numbers last for nine years at a million messages a second.
+
+## When a writer dies
+
+A writer that dies between the claim and `READY` leaves a hole, and readers do not go past it. To repair it, call
+`Recover` from time to time in any process that has a `Writer`:
+
+```go
+for range time.Tick(100 * time.Millisecond) {
+	if count := writer.Recover(5 * time.Millisecond); count > 0 {
+		log.Printf("gave up %d positions of dead writers", count)
+	}
+}
+```
+
+- **It died while it was filling the slot.** The slot is given up only if the owner is gone. Every writer holds a lock
+  on the file, and the kernel releases it when the process ends, even after `kill -9`. Process numbers are not used, so
+  this works between containers that share the file.
+- **It died before it marked the slot.** Nobody knows who it was, so `Recover` waits for the grace period. A mistake is
+  harmless: a writer that was only slow finds out before it writes anything, and takes another position.
+
+`Publish` does the same for the one slot it needs, so writers do not get stuck even if nobody calls `Recover`. Readers
+step over the holes and count them in `Abandoned`.
+
+On macOS only the second case is repaired.
+
+## Speed
+
+By default the payload is copied with atomic words, so there is no data race in the sense of the Go memory model. On
+x86 there is a faster way, a plain copy:
+
+```
+go build -tags sharedfifo_fastcopy
+```
+
+Strictly speaking this is a data race when a writer overtakes a reader in the middle of a copy. The reader detects it
+and throws the copy away, and x86 keeps the order that this needs, but the Go memory model does not promise anything.
+On other processors the tag has no effect. Processes with and without the tag can share a FIFO.
+
+Messages of 256 bytes on a laptop (i7-10750H), one writer:
+
+- Default: about 1.1 microseconds to publish, 1.3 to publish and read back.
+- `sharedfifo_fastcopy`: about 0.29 microseconds to publish, 0.38 to publish and read back.
 
 ## Similar projects
 
@@ -109,4 +148,9 @@ go test -bench . -run xxx
 ```
 
 `TestManyProcesses` runs three writers and two readers as separate processes and checks every byte, the order of the
-messages of each writer, and that received + lost adds up.
+messages of each writer, and that received + lost adds up. `TestKillWriters` does the same while writers are killed at
+random moments.
+
+## License
+
+MIT

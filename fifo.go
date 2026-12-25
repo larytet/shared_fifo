@@ -12,6 +12,8 @@
 //
 // Writers never wait for readers. A reader that is too slow is lapped, and it
 // knows exactly how many messages it lost.
+//
+// A writer can die before it sets READY. See Writer.Recover.
 package sharedfifo
 
 import (
@@ -23,25 +25,45 @@ import (
 	"runtime"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
-// A slot header is one word: sequence << 2 | ready | allocated.
-// The sequence of a message is its position in the FIFO plus one, so that a
-// slot full of zeros has never been used.
+// A slot header is one word: sequence | owner | flags. The sequence of a message
+// is its position in the FIFO plus one, so that a slot full of zeros has never
+// been used. The owner is the number of the writer, see lock_linux.go. It is in
+// the same word, because a writer can die at any moment, and there must be no
+// moment when a slot is allocated and nobody knows by whom.
 const (
-	allocated uint64 = 1
-	ready     uint64 = 2
-	flagBits         = 2
+	allocated uint64 = 1 // a writer owns the slot
+	ready     uint64 = 2 // the owner has finished
+	abandoned uint64 = 4 // set by recovery with ready: there is no message here
+
+	flagBits      = 3
+	ownerBits     = 13
+	sequenceShift = flagBits + ownerBits
+	maxOwner      = 1<<ownerBits - 1
+	maxPosition   = 1<<(64-sequenceShift) - 2 // nine years at a million messages a second
 )
 
+func makeHeader(sequence, owner, flags uint64) uint64 {
+	return sequence<<sequenceShift | owner<<flagBits | flags
+}
+
+func headerSequence(header uint64) uint64 { return header >> sequenceShift }
+
+func headerOwner(header uint64) uint64 { return header >> flagBits & maxOwner }
+
 const (
-	magic          uint64 = 0x314f464946524853 // "SHRFIFO1"
+	magic          uint64 = 0x324f464946524853 // "SHRFIFO2"
 	fileHeaderSize        = 128                // two cache lines, see fileHeader
 	slotHeaderSize        = 16                 // header word and message size
 	cacheLine             = 64
 	wordSize              = 8
 	spinsPerYield         = 128
+
+	// How long Publish waits for a slot before it suspects that somebody died.
+	stallTimeout = 10 * time.Millisecond
 )
 
 var (
@@ -49,6 +71,10 @@ var (
 	ErrTooLarge = errors.New("sharedfifo: message is larger than a slot")
 	// ErrNotFIFO means that the file is not a FIFO of this version.
 	ErrNotFIFO = errors.New("sharedfifo: not a FIFO file")
+	// ErrTooManyWriters means that 8191 writers have the FIFO open.
+	ErrTooManyWriters = errors.New("sharedfifo: too many writers")
+	// ErrExhausted means that the FIFO has run out of sequence numbers.
+	ErrExhausted = errors.New("sharedfifo: out of sequence numbers, create a new FIFO")
 )
 
 // fileHeader is at the start of the file. The tail has a cache line of its own,
@@ -178,7 +204,10 @@ func (r *ring) Tail() uint64 { return r.file.tail.Load() }
 
 // Writer publishes messages. It is safe for concurrent use, and any number of
 // processes can have a Writer for the same FIFO.
-type Writer struct{ *ring }
+type Writer struct {
+	*ring
+	identity identity
+}
 
 // OpenWriter maps an existing FIFO for writing.
 func OpenWriter(path string) (*Writer, error) {
@@ -186,16 +215,32 @@ func OpenWriter(path string) (*Writer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Writer{r}, nil
+	identity, err := newIdentity(path)
+	if err != nil {
+		r.Close()
+		return nil, err
+	}
+	w := &Writer{ring: r, identity: identity}
+	w.dropInherited()
+	return w, nil
+}
+
+// Close unmaps the FIFO. The file stays, remove it with os.Remove.
+func (w *Writer) Close() error {
+	return errors.Join(w.ring.Close(), w.identity.close())
 }
 
 // Publish appends a message and returns its position in the FIFO.
 //
 // It never waits for readers. It waits only if the slot still belongs to a
-// writer that is a full lap behind.
+// writer that is a full lap behind. If that writer is dead, Publish takes the
+// slot away from it.
 func (w *Writer) Publish(message []byte) (uint64, error) {
 	if len(message) > w.maxMessage {
 		return 0, ErrTooLarge
+	}
+	if w.file.tail.Load() >= maxPosition-maxOwner {
+		return 0, ErrExhausted
 	}
 	position := w.claim()
 	w.fill(position, message)
@@ -205,43 +250,73 @@ func (w *Writer) Publish(message []byte) (uint64, error) {
 
 // claim takes the next slot and marks it allocated, but not ready.
 func (w *Writer) claim() uint64 {
-	position := w.file.tail.Add(1) - 1
-	header := w.slot(position).header
-	sequence := position + 1
-	var previous uint64 // what the owner from the previous lap leaves behind
-	if position >= w.capacity {
-		previous = (sequence-w.capacity)<<flagBits | allocated | ready
-	}
-	for spins := 1; header.Load() != previous; spins++ {
-		if spins%spinsPerYield == 0 {
-			runtime.Gosched()
+	for {
+		position := w.file.tail.Add(1) - 1
+		if w.mark(position) {
+			return position
 		}
 	}
-	header.Store(sequence<<flagBits | allocated)
-	return position
+}
+
+// mark puts the name of this writer on a slot that it got from the tail. It
+// fails if the writer was so slow that recovery has given the position up. This
+// is harmless, nothing is written yet: take another position.
+func (w *Writer) mark(position uint64) bool {
+	header := w.slot(position).header
+	sequence := position + 1
+	mine := makeHeader(sequence, w.identity.owner, allocated)
+	var waitingSince time.Time
+	var stalled uint64
+	for spins := 1; ; spins++ {
+		current := header.Load()
+		if headerSequence(current) >= sequence {
+			return false
+		}
+		if w.nextPosition(position, current) == position {
+			// The owner from the previous lap has finished.
+			if header.CompareAndSwap(current, mine) {
+				return true
+			}
+			continue
+		}
+		if spins%spinsPerYield != 0 {
+			continue
+		}
+		runtime.Gosched()
+		if now := time.Now(); waitingSince.IsZero() || current != stalled {
+			waitingSince, stalled = now, current
+		} else if now.Sub(waitingSince) > stallTimeout {
+			w.abandon(position, current)
+			waitingSince = now
+		}
+	}
+}
+
+// nextPosition tells which position a slot is waiting for. While an owner is
+// filling the slot, it is the position of that owner.
+func (r *ring) nextPosition(position, header uint64) uint64 {
+	sequence := headerSequence(header)
+	switch {
+	case sequence == 0: // never used
+		return position & (r.capacity - 1)
+	case header&ready == 0:
+		return sequence - 1
+	}
+	return sequence - 1 + r.capacity
 }
 
 // fill copies the message. A slow reader can be copying the same slot right
-// now, that is why every word is atomic. The reader will notice the new header
-// and throw its copy away.
+// now. It will notice the new header and throw its copy away.
 func (w *Writer) fill(position uint64, message []byte) {
 	s := w.slot(position)
 	s.size.Store(uint64(len(message)))
-	word := 0
-	for ; len(message) >= wordSize; word++ {
-		s.payload[word].Store(binary.NativeEndian.Uint64(message))
-		message = message[wordSize:]
-	}
-	if len(message) > 0 {
-		var last [wordSize]byte
-		copy(last[:], message)
-		s.payload[word].Store(binary.NativeEndian.Uint64(last[:]))
-	}
+	store(s.payload, message)
 }
 
-// commit hands the slot over to the readers.
+// commit hands the slot over to the readers. A plain store is enough: nobody
+// else touches a slot that belongs to a live writer.
 func (w *Writer) commit(position uint64) {
-	w.slot(position).header.Store((position+1)<<flagBits | allocated | ready)
+	w.slot(position).header.Store(makeHeader(position+1, w.identity.owner, allocated|ready))
 }
 
 // Status is the result of Reader.Read.
@@ -253,7 +328,7 @@ const (
 	// Empty means that nobody has marked the next slot yet.
 	Empty
 	// Allocated means that a writer owns the next slot and has not finished.
-	// If this lasts, the writer is stuck or dead.
+	// If this lasts, the writer is stuck or dead, see Writer.Recover.
 	Allocated
 	// Lapped means that the reader was too slow and lost messages. Read has
 	// already moved the reader forward, see Lost.
@@ -279,8 +354,9 @@ func (s Status) String() string {
 // one for each goroutine.
 type Reader struct {
 	*ring
-	cursor uint64
-	lost   uint64
+	cursor    uint64
+	lost      uint64
+	abandoned uint64
 }
 
 // OpenReader maps an existing FIFO for reading. The reader starts at the tail
@@ -304,25 +380,37 @@ func (r *Reader) Rewind() {
 // Position is the position of the next message to read.
 func (r *Reader) Position() uint64 { return r.cursor }
 
-// Lost is the number of messages this reader missed because it was lapped.
+// Lost is the number of positions this reader missed because it was lapped.
 func (r *Reader) Lost() uint64 { return r.lost }
+
+// Abandoned is the number of positions this reader stepped over because their
+// writer died, or was given up by recovery, before it published a message.
+func (r *Reader) Abandoned() uint64 { return r.abandoned }
 
 // Read copies the next message into buffer and returns it. It never blocks. If
 // the buffer is smaller than MaxMessage, Read allocates a new one. The returned
 // message is valid only with status OK.
 func (r *Reader) Read(buffer []byte) ([]byte, Status) {
-	s := r.slot(r.cursor)
-	expected := r.cursor + 1
-	before := s.header.Load()
-	switch sequence := before >> flagBits; {
-	case sequence < expected:
-		return nil, Empty
-	case sequence > expected:
-		return nil, r.skipLost()
-	case before&ready == 0:
-		return nil, Allocated
+	for {
+		header := r.slot(r.cursor).header.Load()
+		switch sequence, expected := headerSequence(header), r.cursor+1; {
+		case sequence < expected:
+			return nil, Empty
+		case sequence > expected:
+			return nil, r.skipLost()
+		case header&ready == 0:
+			return nil, Allocated
+		case header&abandoned != 0:
+			r.cursor++
+			r.abandoned++
+		default:
+			return r.copyMessage(header, buffer)
+		}
 	}
+}
 
+func (r *Reader) copyMessage(before uint64, buffer []byte) ([]byte, Status) {
+	s := r.slot(r.cursor)
 	size := s.size.Load()
 	if size > uint64(r.maxMessage) { // cannot happen unless the file is damaged
 		size = uint64(r.maxMessage)
@@ -331,16 +419,7 @@ func (r *Reader) Read(buffer []byte) ([]byte, Status) {
 		buffer = make([]byte, r.maxMessage)
 	}
 	message := buffer[:size]
-	rest, word := message, 0
-	for ; len(rest) >= wordSize; word++ {
-		binary.NativeEndian.PutUint64(rest, s.payload[word].Load())
-		rest = rest[wordSize:]
-	}
-	if len(rest) > 0 {
-		var last [wordSize]byte
-		binary.NativeEndian.PutUint64(last[:], s.payload[word].Load())
-		copy(rest, last[:])
-	}
+	load(message, s.payload)
 
 	// If a writer has taken the slot meanwhile, the copy is a mix of two messages.
 	if s.header.Load() != before {
