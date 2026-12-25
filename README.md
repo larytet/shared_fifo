@@ -3,6 +3,9 @@
 A broadcast FIFO in shared memory, in Go. Several writers and several readers, in one process or in many,
 share one ring. Every reader sees every message. No dependencies outside the standard library.
 
+The design is explained, with animations, in
+[One Feed, Many Readers: Replacing ZeroMQ With a FIFO in Shared Memory](https://medium.com/@ark5612/one-feed-many-readers-replacing-zeromq-with-a-fifo-in-shared-memory-69863f036ab5?source=friends_link&sk=4bcda82fd3f7058fd20550458e2c8f9e).
+
 ```go
 sharedfifo.Create("/dev/shm/feed", 65536, 256) // slots (a power of two), largest message in bytes
 
